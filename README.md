@@ -3,6 +3,8 @@
 > **One job. Then boom.**  
 > Type one sentence in English or Hinglish, get a tiny shared mini-app (**Bill Split**, **Quick Vote**, or **Event RSVP**), share the link or QR code, and watch it annihilate itself when the job is done.
 
+**Live Demo:** https://antiapp-lake.vercel.app/
+
 No install. No login. No leftover clutter.
 
 ## Stack
