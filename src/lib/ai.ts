@@ -2,30 +2,48 @@ import { z } from "zod";
 import { splitEqually } from "@/lib/upi";
 import type { GenerateResult, TemplateType } from "@/lib/types";
 
+const safeNumber = z
+  .union([z.number(), z.string(), z.null(), z.undefined()])
+  .transform((val) => {
+    if (val === null || val === undefined || val === "") return undefined;
+    const num = typeof val === "number" ? val : Number(String(val).replace(/[^0-9.-]/g, ""));
+    return Number.isFinite(num) && num > 0 ? num : undefined;
+  });
+
+const safeTemplate = z
+  .enum(["bill_split", "quick_vote", "event_rsvp"])
+  .nullish()
+  .catch(undefined);
+
 const rawAiResponseSchema = z.object({
-  supported: z.boolean().nullish().transform((v) => v ?? true),
-  message: z.string().nullish(),
-  suggestedTemplate: z.enum(["bill_split", "quick_vote", "event_rsvp"]).nullish(),
-  template: z.enum(["bill_split", "quick_vote", "event_rsvp"]).nullish(),
-  title: z.string().max(120).nullish(),
-  currency: z.string().max(10).nullish(),
-  total: z.number().finite().positive().nullish(),
+  supported: z
+    .boolean()
+    .nullish()
+    .catch(true)
+    .transform((v) => v ?? true),
+  message: z.string().nullish().catch(undefined),
+  suggestedTemplate: safeTemplate,
+  template: safeTemplate,
+  title: z.string().nullish().catch(undefined),
+  currency: z.string().nullish().catch(undefined),
+  total: safeNumber,
   people: z
     .array(
       z.union([
-        z.string().min(1).max(40),
+        z.string(),
         z.object({
-          name: z.string().min(1).max(40),
-          amount: z.number().finite().positive().nullish(),
+          name: z.string().nullish(),
+          amount: safeNumber,
         }),
       ])
     )
-    .nullish(),
-  options: z.array(z.string().min(1).max(100)).nullish(),
-  eventAt: z.string().nullish(),
-  venue: z.string().max(120).nullish(),
-  note: z.string().max(240).nullish(),
-  maxHours: z.number().finite().positive().max(720).nullish(),
+    .nullish()
+    .catch(undefined),
+  options: z.array(z.string()).nullish().catch(undefined),
+  eventAt: z.string().nullish().catch(undefined),
+  venue: z.string().nullish().catch(undefined),
+  note: z.string().nullish().catch(undefined),
+  maxHours: safeNumber,
 });
 
 function normalizeCurrency(raw?: string | null): string {
@@ -49,7 +67,7 @@ You ONLY output valid JSON (no markdown fences, no prose) choosing one of 3 temp
 2. "quick_vote": Group poll / voting between options (food, movie, place, time, etc.).
 3. "event_rsvp": Meetup/party/plan attendance (Yes/No/Maybe).
 
-Return this exact JSON shape:
+Return this exact JSON shape (omit unused fields or set them to null):
 {
   "supported": true,
   "message": "optional short friendly note in English",
@@ -80,8 +98,33 @@ Rules:
   - Set "eventAt" as local datetime "YYYY-MM-DDTHH:mm" if a date/time is mentioned (resolve "tomorrow", "kal", "tonight", "aaj shaam", "Saturday" relative to ${nowIso}).
   - Include "venue" if mentioned.
   - Default maxHours to 48 (or hours until event + 2).
-- If the request really does NOT fit bill_split, quick_vote, or event_rsvp (e.g., "build me a full CRM" or "write an essay"):
-  - Return { "supported": false, "message": "Short explanation that v1 supports Bill Split, Quick Vote, and Event RSVP.", "suggestedTemplate": "bill_split" | "quick_vote" | "event_rsvp" }.`;
+- If the request is incomplete, cut off, or does NOT fit bill_split, quick_vote, or event_rsvp:
+  - Return { "supported": false, "message": "Short helpful guidance asking for missing details or explaining v1 supports Bill Split, Quick Vote, and Event RSVP.", "suggestedTemplate": "bill_split" | "quick_vote" | "event_rsvp" }.`;
+}
+
+async function callGeminiWithRetry(endpoint: string, apiKey: string, payload: string): Promise<Response> {
+  let lastResponse: Response | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: payload,
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (response.ok || (response.status !== 429 && response.status !== 503)) {
+      return response;
+    }
+
+    lastResponse = response;
+    if (attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+  }
+  return lastResponse!;
 }
 
 export async function generateAppDraftFromSentence(prompt: string): Promise<GenerateResult> {
@@ -95,37 +138,34 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
     model
   )}:generateContent`;
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
+  const body = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: buildSystemPrompt(new Date().toISOString()) }],
     },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: buildSystemPrompt(new Date().toISOString()) }],
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: prompt }],
       },
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: prompt }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.2,
-        responseMimeType: "application/json",
-      },
-    }),
-    signal: AbortSignal.timeout(15_000),
+    ],
+    generationConfig: {
+      temperature: 0.2,
+      responseMimeType: "application/json",
+    },
   });
+
+  const response = await callGeminiWithRetry(endpoint, apiKey, body);
 
   if (!response.ok) {
     const errText = await response.text().catch(() => "");
     console.error(`[gemini] HTTP ${response.status}:`, errText.slice(0, 400));
     if (response.status === 401 || response.status === 403) {
       throw new Error(
-        "Gemini API key was rejected. Check GEMINI_API_KEY in .env.local (standard Google AI Studio keys start with AIza...)."
+        "Gemini API key was rejected. Check GEMINI_API_KEY in your environment variables."
       );
+    }
+    if (response.status === 503 || response.status === 429) {
+      throw new Error("Gemini is briefly busy right now — tap Build again or use the manual form.");
     }
     throw new Error(`Gemini request failed (${response.status}). Try the manual form below.`);
   }
@@ -155,6 +195,7 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
 
   const parsed = rawAiResponseSchema.safeParse(parsedUnknown);
   if (!parsed.success) {
+    console.error("[gemini] schema mismatch:", JSON.stringify(parsed.error.issues), rawText.slice(0, 400));
     throw new Error("AI response did not match the template schema. Use the manual form.");
   }
 
@@ -163,9 +204,9 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
     return {
       supported: false,
       message:
-        data.message ||
+        data.message?.trim() ||
         "AntiApp v1 supports Bill Split, Quick Vote, and Event RSVP. Pick a template manually below!",
-      suggestedTemplate: data.suggestedTemplate || "quick_vote",
+      suggestedTemplate: data.suggestedTemplate || "bill_split",
     };
   }
 
@@ -176,36 +217,52 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
   );
 
   if (template === "bill_split") {
-    const rawPeople = data.people && data.people.length >= 2 ? data.people : ["Friend 1", "You"];
-    const hasCustomAmounts = rawPeople.some(
-      (p) => typeof p === "object" && typeof p.amount === "number"
-    );
+    const cleanedPeople = (data.people || [])
+      .map((p) => {
+        if (typeof p === "string") {
+          const name = p.trim().slice(0, 40);
+          return name ? { name, amount: undefined } : null;
+        }
+        const name = (p.name || "").trim().slice(0, 40);
+        return name ? { name, amount: p.amount } : null;
+      })
+      .filter((p): p is { name: string; amount: number | undefined } => p !== null)
+      .slice(0, 30);
+
+    const rawPeople =
+      cleanedPeople.length >= 2
+        ? cleanedPeople
+        : [
+            { name: "Friend 1", amount: undefined },
+            { name: "You", amount: undefined },
+          ];
+
+    const hasCustomAmounts = rawPeople.some((p) => typeof p.amount === "number");
     const total =
       data.total ??
       (hasCustomAmounts
-        ? rawPeople.reduce((sum, p) => sum + (typeof p === "object" ? p.amount || 0 : 0), 0)
+        ? rawPeople.reduce((sum, p) => sum + (p.amount || 0), 0)
         : 1000);
     const shares = splitEqually(total, rawPeople.length);
-    const people = rawPeople.map((p, idx) =>
-      typeof p === "string"
-        ? { name: p.trim(), amount: shares[idx] ?? 0 }
-        : { name: p.name.trim(), amount: p.amount ?? shares[idx] ?? 0 }
-    );
+    const people = rawPeople.map((p, idx) => ({
+      name: p.name,
+      amount: p.amount ?? shares[idx] ?? 0,
+    }));
     const finalTotal = Number(people.reduce((s, p) => s + p.amount, 0).toFixed(2));
 
     return {
       supported: true,
-      message: data.message ?? undefined,
+      message: data.message?.trim() || undefined,
       draft: {
         template: "bill_split",
-        title: (data.title || "Group Bill Split").slice(0, 80),
+        title: (data.title?.trim() || "Group Bill Split").slice(0, 80),
         expiresInMinutes,
         billSplit: {
           currency: normalizeCurrency(data.currency),
           total: finalTotal > 0 ? finalTotal : total,
           splitMode: hasCustomAmounts ? "custom" : "equal",
           people,
-          note: (data.note || "").slice(0, 200),
+          note: (data.note?.trim() || "").slice(0, 200),
           ends: "all_paid",
         },
       },
@@ -213,18 +270,21 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
   }
 
   if (template === "quick_vote") {
-    const options =
-      data.options && data.options.length >= 2 ? data.options.slice(0, 10) : ["Option A", "Option B"];
+    const cleanedOptions = (data.options || [])
+      .map((o) => o.trim().slice(0, 100))
+      .filter(Boolean)
+      .slice(0, 10);
+    const options = cleanedOptions.length >= 2 ? cleanedOptions : ["Option A", "Option B"];
     return {
       supported: true,
-      message: data.message ?? undefined,
+      message: data.message?.trim() || undefined,
       draft: {
         template: "quick_vote",
-        title: (data.title || "Quick Vote").slice(0, 80),
+        title: (data.title?.trim() || "Quick Vote").slice(0, 80),
         expiresInMinutes: Math.min(expiresInMinutes, 7 * 24 * 60),
         quickVote: {
           options,
-          note: (data.note || "").slice(0, 200),
+          note: (data.note?.trim() || "").slice(0, 200),
           ends: "deadline",
         },
       },
@@ -233,16 +293,16 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
 
   return {
     supported: true,
-    message: data.message ?? undefined,
+    message: data.message?.trim() || undefined,
     draft: {
       template: "event_rsvp",
-      title: (data.title || "Event RSVP").slice(0, 80),
+      title: (data.title?.trim() || "Event RSVP").slice(0, 80),
       expiresInMinutes,
       eventRsvp: {
-        eventAt: data.eventAt || "",
-        venue: data.venue || "",
-        note: (data.note || "").slice(0, 240),
-        ends: data.eventAt ? "event_time" : "deadline",
+        eventAt: (data.eventAt?.trim() || "").slice(0, 40),
+        venue: (data.venue?.trim() || "").slice(0, 120),
+        note: (data.note?.trim() || "").slice(0, 240),
+        ends: data.eventAt?.trim() ? "event_time" : "deadline",
       },
     },
   };
