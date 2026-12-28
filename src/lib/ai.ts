@@ -3,32 +3,32 @@ import { splitEqually } from "@/lib/upi";
 import type { GenerateResult, TemplateType } from "@/lib/types";
 
 const rawAiResponseSchema = z.object({
-  supported: z.boolean().default(true),
-  message: z.string().optional(),
-  suggestedTemplate: z.enum(["bill_split", "quick_vote", "event_rsvp"]).optional(),
-  template: z.enum(["bill_split", "quick_vote", "event_rsvp"]).optional(),
-  title: z.string().max(80).optional(),
-  currency: z.string().max(5).optional(),
-  total: z.number().finite().positive().optional(),
+  supported: z.boolean().nullish().transform((v) => v ?? true),
+  message: z.string().nullish(),
+  suggestedTemplate: z.enum(["bill_split", "quick_vote", "event_rsvp"]).nullish(),
+  template: z.enum(["bill_split", "quick_vote", "event_rsvp"]).nullish(),
+  title: z.string().max(120).nullish(),
+  currency: z.string().max(10).nullish(),
+  total: z.number().finite().positive().nullish(),
   people: z
     .array(
       z.union([
         z.string().min(1).max(40),
         z.object({
           name: z.string().min(1).max(40),
-          amount: z.number().finite().positive().optional(),
+          amount: z.number().finite().positive().nullish(),
         }),
       ])
     )
-    .optional(),
-  options: z.array(z.string().min(1).max(100)).optional(),
-  eventAt: z.string().optional(),
-  venue: z.string().max(120).optional(),
-  note: z.string().max(200).optional(),
-  maxHours: z.number().finite().positive().max(720).optional(),
+    .nullish(),
+  options: z.array(z.string().min(1).max(100)).nullish(),
+  eventAt: z.string().nullish(),
+  venue: z.string().max(120).nullish(),
+  note: z.string().max(240).nullish(),
+  maxHours: z.number().finite().positive().max(720).nullish(),
 });
 
-function normalizeCurrency(raw?: string): string {
+function normalizeCurrency(raw?: string | null): string {
   if (!raw) return "INR";
   const upper = raw.trim().toUpperCase();
   if (upper === "RS" || upper === "₹" || upper === "RUPEES" || upper === "INR") return "INR";
@@ -195,17 +195,17 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
 
     return {
       supported: true,
-      message: data.message,
+      message: data.message ?? undefined,
       draft: {
         template: "bill_split",
-        title: data.title || "Group Bill Split",
+        title: (data.title || "Group Bill Split").slice(0, 80),
         expiresInMinutes,
         billSplit: {
           currency: normalizeCurrency(data.currency),
           total: finalTotal > 0 ? finalTotal : total,
           splitMode: hasCustomAmounts ? "custom" : "equal",
           people,
-          note: data.note || "",
+          note: (data.note || "").slice(0, 200),
           ends: "all_paid",
         },
       },
@@ -217,14 +217,14 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
       data.options && data.options.length >= 2 ? data.options.slice(0, 10) : ["Option A", "Option B"];
     return {
       supported: true,
-      message: data.message,
+      message: data.message ?? undefined,
       draft: {
         template: "quick_vote",
-        title: data.title || "Quick Vote",
+        title: (data.title || "Quick Vote").slice(0, 80),
         expiresInMinutes: Math.min(expiresInMinutes, 7 * 24 * 60),
         quickVote: {
           options,
-          note: data.note || "",
+          note: (data.note || "").slice(0, 200),
           ends: "deadline",
         },
       },
@@ -233,15 +233,15 @@ export async function generateAppDraftFromSentence(prompt: string): Promise<Gene
 
   return {
     supported: true,
-    message: data.message,
+    message: data.message ?? undefined,
     draft: {
       template: "event_rsvp",
-      title: data.title || "Event RSVP",
+      title: (data.title || "Event RSVP").slice(0, 80),
       expiresInMinutes,
       eventRsvp: {
         eventAt: data.eventAt || "",
         venue: data.venue || "",
-        note: data.note || "",
+        note: (data.note || "").slice(0, 240),
         ends: data.eventAt ? "event_time" : "deadline",
       },
     },
